@@ -1,0 +1,733 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Living ASCII Portrait</title>
+<style>
+  :root{ color-scheme:dark; --g:#a6ff2e; --bg:#050607; }
+  *{ box-sizing:border-box; }
+  html,body{ margin:0; height:100%; background:var(--bg); color:#cfd6d0; overflow:hidden;
+    font:13px/1.3 ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace; }
+  #stage{ position:fixed; inset:0; display:grid; place-items:center; touch-action:none; }
+  #wrap{ position:relative; }
+  canvas{ display:block; }
+  .reticle{ position:fixed; left:0; top:0; width:30px; height:30px; margin:-15px 0 0 -15px; pointer-events:none;
+    opacity:0; will-change:transform,opacity; }
+  .reticle::before,.reticle::after{ content:""; position:absolute; background:#fff; border-radius:1px;
+    box-shadow:0 0 10px 2px rgba(255,255,255,.65); }
+  .reticle::before{ left:13px; top:7px; width:4px; height:16px; }
+  .reticle::after { left:7px; top:13px; width:16px; height:4px; }
+  .marker{ position:absolute; width:34px; height:34px; margin:-17px 0 0 -17px; border:2px solid var(--g);
+    border-radius:50%; pointer-events:none; box-shadow:0 0 12px var(--g); }
+  #bar{ position:fixed; left:50%; bottom:max(10px,env(safe-area-inset-bottom)); transform:translateX(-50%);
+    display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:center;
+    max-width:calc(100vw - 16px); padding:8px 10px; border-radius:14px;
+    background:rgba(18,20,22,.82); border:1px solid rgba(255,255,255,.08); backdrop-filter:blur(8px);
+    -webkit-backdrop-filter:blur(8px); z-index:5; }
+  #bar button,#bar label.btn{ appearance:none; border:1px solid rgba(255,255,255,.14); background:#1b1e21; color:#e8efe9;
+    padding:7px 11px; border-radius:9px; font:inherit; cursor:pointer; user-select:none; -webkit-user-select:none; }
+  #bar button:hover,#bar label.btn:hover{ border-color:var(--g); }
+  #bar button[aria-pressed="true"]{ background:var(--g); color:#0b0f05; border-color:var(--g); }
+  #bar .primary{ background:var(--g)!important; color:#0b0f05!important; border-color:var(--g)!important; font-weight:700; }
+  #bar label.rng{ display:flex; gap:6px; align-items:center; color:#9aa59c; }
+  #bar input[type=range]{ width:96px; accent-color:var(--g); }
+  #file{ display:none; }
+  #palette{ display:flex; gap:4px; }
+  #palette span{ width:18px; height:18px; border-radius:50%; border:1px solid rgba(255,255,255,.25); cursor:pointer; }
+  #status{ position:fixed; left:50%; top:max(10px,env(safe-area-inset-top)); transform:translateX(-50%);
+    padding:6px 12px; border-radius:999px; background:rgba(18,20,22,.82); color:var(--g); z-index:6;
+    border:1px solid rgba(255,255,255,.08); opacity:0; transition:opacity .35s; pointer-events:none;
+    max-width:calc(100vw - 20px); text-align:center; }
+  #status.show{ opacity:1; }
+  #drop{ position:fixed; inset:0; display:none; place-items:center; background:rgba(5,6,7,.8); color:var(--g);
+    font-size:20px; z-index:9; border:2px dashed var(--g); }
+  #drop.on{ display:grid; }
+  #nogl{ display:none; position:fixed; inset:0; place-items:center; padding:24px; text-align:center; }
+</style>
+</head>
+<body>
+<div id="stage"><div id="wrap"><canvas id="c"></canvas></div></div>
+<div class="reticle" id="reticle"></div>
+<div id="status" role="status" aria-live="polite"></div>
+<div id="drop">Drop a photo</div>
+<div id="nogl">This browser can't run WebGL, which this page needs. Try a current Chrome, Safari, Firefox or Edge.</div>
+
+<div id="bar">
+  <label class="btn primary" for="file">Upload photo</label>
+  <input id="file" type="file" accept="image/*">
+  <label class="rng">Detail <input id="detail" type="range" min="40" max="200" step="1"></label>
+  <label class="rng" title="100% = every cell averages exactly to your photo's colour. Lower = more vivid characters on black.">Color match <input id="match" type="range" min="0" max="100" value="100"></label>
+  <div id="palette" aria-label="Detected colours"></div>
+  <button id="mono" type="button" aria-pressed="false">Green</button>
+  <label class="rng">Motion <input id="motion" type="range" min="0" max="100" value="35"></label>
+  <button id="eyes" type="button" aria-pressed="false">Set eyes</button>
+  <button id="replay" type="button">Replay</button>
+  <button id="reset" type="button" title="Forget my photo and show the demo">Demo</button>
+</div>
+
+<script>
+(async () => {
+'use strict';
+
+/* ------------------------------------------------------------------ config */
+const RAMP = " .,~-:=+*!?7%8@0";            // dark -> bright glyphs
+const N = RAMP.length;
+const MAX_EYES = 8;
+const CELL_ASPECT = 1.8;                    // glyph height / width
+const FONT = 'ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono","Liberation Mono",monospace';
+const MP_VER = '0.10.14';
+const MP_JS = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VER}/+esm`;
+const MP_WASM = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VER}/wasm`;
+const MP_MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+/* ---------------------------------------------------------------- elements */
+const $ = id => document.getElementById(id);
+const canvas = $('c'), wrap = $('wrap'), reticle = $('reticle'), statusEl = $('status');
+const bar = $('bar'), fileIn = $('file'), detailIn = $('detail');
+
+/* ------------------------------------------------------------------- state */
+const S = {
+  src: null,            // work canvas holding the full (capped) source image
+  iw: 1, ih: 1,
+  cols: 100, rows: 60,
+  eyes: [],             // [{cx,cy,rx,ry}] in 0..1 image uv
+  skin: new Float32Array(MAX_EYES * 3),
+  levels: [0.05, 0.95, 1],
+  mono: 0, gain: 1, match: 1, motion: 0.35, isDemo: true, blobP: null, cov: new Float32Array(N).fill(1), dpr: 1, boxW: 0, boxH: 0,
+  revealStart: 0, setEyes: false, eyeClicks: [],
+  userCols: null,
+};
+let forceBlink = null;
+
+/* ------------------------------------------------------------------ status */
+let statusTimer = 0;
+function say(msg, ms = 3200){
+  statusEl.textContent = msg; statusEl.classList.add('show');
+  clearTimeout(statusTimer);
+  if (ms) statusTimer = setTimeout(() => statusEl.classList.remove('show'), ms);
+}
+
+/* ------------------------------------------------------------------- WebGL */
+const VS = `attribute vec2 a; void main(){ gl_Position = vec4(a,0.0,1.0); }`;
+const FS = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+uniform sampler2D uGrid, uAtlas;
+uniform vec2  uRes, uCells, uGlyph, uPtr;
+uniform float uTime, uReveal, uN, uMono, uAspect, uPtrS, uBreath, uBlink, uEyeN, uGain, uMotion, uMatch;
+uniform float uCov[${N}];
+uniform vec3  uLevels;
+uniform vec4  uEye[${MAX_EYES}];
+uniform vec3  uSkin[${MAX_EYES}];
+
+float hash(vec2 p){ p = fract(p*vec2(123.34,456.21)); p += dot(p,p+45.32); return fract(p.x*p.y); }
+const vec3 LUM = vec3(0.299,0.587,0.114);
+
+void main(){
+  vec2 frag = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
+  vec2 cs   = uRes / uCells;
+  vec2 cell = min(floor(frag / cs), uCells - 1.0);
+  vec2 local = frag / cs - cell;
+  vec2 uv = (cell + 0.5) / uCells;
+
+  /* assemble-from-noise timing */
+  float h = hash(cell);
+  float d = distance(uv, vec2(0.5,0.45));
+  float s = clamp((uReveal*1.6 - (h*0.55 + d*0.9)) / 0.35, 0.0, 1.0);
+
+  /* ---- motion: breathing, parallax, lens around pointer ---- */
+  vec2 p = uv;
+  vec2 anchor = vec2(0.5, 0.95);
+  p = anchor + (p - anchor) / (1.0 + 0.014*uBreath*uMotion);
+  p.y -= 0.003*uBreath*uMotion;
+
+  vec2 pp = uPtr - 0.5;
+  float depth = dot(texture2D(uGrid, uv).rgb, LUM);
+  p -= pp * 0.045 * uMotion * (depth - 0.30) * (0.4 + 0.6*uPtrS);
+  p.x += pp.x * 0.010 * uMotion;
+
+  vec2 dd = (uv - uPtr) * vec2(uAspect, 1.0);
+  float r2 = dot(dd, dd);
+  float lens = exp(-r2*38.0) * uPtrS;
+  float glow = exp(-r2*12.0) * uPtrS;
+  p = uPtr + (p - uPtr) * (1.0 - 0.32*lens*uMotion);
+
+  vec3 col = texture2D(uGrid, clamp(p, 0.0, 1.0)).rgb;
+
+  /* ---- eyelids ---- */
+  if (uBlink > 0.002){
+    for (int i = 0; i < ${MAX_EYES}; i++){
+      if (float(i) >= uEyeN) break;
+      vec4 e = uEye[i];
+      vec2 q = (p - e.xy) / e.zw;
+      float ell = 1.0 - smoothstep(0.72, 1.0, length(q));
+      float lidY = -1.05 + 2.25*uBlink;
+      float cover = ell * (1.0 - smoothstep(lidY-0.14, lidY+0.14, q.y));
+      float lash  = ell * (1.0 - smoothstep(0.0, 0.22, abs(q.y - lidY)));
+      col = mix(col, uSkin[i]*0.92, cover);
+      col *= 1.0 - 0.6*lash*step(uBlink, 0.97);
+    }
+  }
+
+  /* ---- tone / glyph selection ---- */
+  vec3 lv = clamp((col - uLevels.x) / (uLevels.y - uLevels.x), 0.0, 1.0);
+  float lum = pow(dot(lv, LUM), uLevels.z);
+  lum = clamp(lum + glow*0.08, 0.0, 1.0);          /* no random flicker: glyphs are stable */
+
+  float idx = floor(lum*(uN-1.0) + 0.5);
+  float flash = 0.0, vis = 1.0;
+  if (s < 1.0){
+    float tick = floor(uTime*14.0);
+    if (s > 0.0){
+      if (hash(cell + tick) > s) idx = floor(hash(cell*1.7 + tick) * uN);
+      flash = 1.0 - s;
+    } else {
+      vis = step(0.94, hash(cell + 3.1)) * 0.75;
+      idx = 1.0 + floor(hash(cell*1.3 + tick) * (uN - 1.0));
+      flash = 1.0;
+    }
+  }
+
+  vec2 inset = 0.5 / uGlyph;
+  vec2 lc = mix(inset, 1.0 - inset, local);
+  float a = texture2D(uAtlas, vec2((idx + lc.x)/uN, lc.y)).a;
+
+  /* Colour fidelity: the glyph carries the photo's own colour for this cell.
+     A glyph only inks part of its cell, so lift it by 1/coverage, then clamp by
+     dividing by the max channel: brightness is compensated but hue and saturation stay exact. */
+  float cov = 1.0;
+  for (int i = 0; i < ${N}; i++){ if (float(i) == idx) cov = uCov[i]; }
+  /* Exact-average colour match, solved in linear light (how the eye averages a cell):
+       cov*G + (1-cov)*B = target,  with B = fill*target and G as bright as allowed.
+     'fill' is the smallest tint that lets the glyph stay within display range, so the
+     glyph stays as vivid as possible while the cell's average equals the photo's colour. */
+  float g = uGain * (1.0 + glow*0.5*(1.0 - uMatch)) * (1.0 + 0.03*uBreath*(1.0 - uMatch));
+  vec3 t = mix(col, vec3(0.62,1.0,0.22)*lum, uMono) * g;
+  float mt = max(max(t.r, t.g), t.b);
+  if (mt > 1.0) t /= mt;
+  vec3 tl = pow(t, vec3(2.2));
+  float mxl = max(max(tl.r, tl.g), tl.b);
+  float cv = max(cov, 0.04);
+  float sMin = mxl > cv ? (1.0 - cv/mxl)/(1.0 - cv) : 0.0;
+  float fillS = (cov < 0.02) ? uMatch : clamp(sMin, 0.0, 1.0)*uMatch;
+  vec3 Bl = tl * fillS * s;                                   /* tint behind the glyph (fades in with reveal) */
+  vec3 Gl = tl * (1.0 - (1.0 - cv)*fillS) / cv;
+  float gm = max(max(Gl.r, Gl.g), Gl.b);
+  if (gm > 1.0) Gl /= gm;
+  Gl = mix(Gl, pow(vec3(0.65,1.0,0.25), vec3(2.2)), flash*0.85);
+  vec3 outl = mix(Bl, Gl, a*vis);
+  gl_FragColor = vec4(pow(outl, vec3(1.0/2.2)), 1.0);
+}`;
+
+let gl, prog, U = {}, texGrid, texAtlas, glyphPx = [8, 14];
+
+function compile(type, src){
+  const sh = gl.createShader(type); gl.shaderSource(sh, src); gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+  return sh;
+}
+function initGL(){
+  gl = canvas.getContext('webgl', { alpha:false, antialias:false, powerPreference:'high-performance' })
+    || canvas.getContext('experimental-webgl', { alpha:false });
+  if (!gl) return false;
+  prog = gl.createProgram();
+  gl.attachShader(prog, compile(gl.VERTEX_SHADER, VS));
+  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FS));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  gl.useProgram(prog);
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, 'a');
+  gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  U = {};
+  ['uGrid','uAtlas','uRes','uCells','uGlyph','uPtr','uTime','uReveal','uN','uMono','uAspect','uPtrS',
+   'uBreath','uBlink','uEyeN','uLevels','uEye','uSkin','uGain','uCov','uMotion','uMatch'].forEach(n => U[n] = gl.getUniformLocation(prog, n));
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+  gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+  texGrid = makeTex(0); texAtlas = makeTex(1);
+  gl.uniform1i(U.uGrid, 0); gl.uniform1i(U.uAtlas, 1);
+  return true;
+}
+function makeTex(unit){
+  const t = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+}
+
+/* -------------------------------------------------------------- glyph atlas */
+function buildAtlas(cwPx, chPx){
+  const cw = Math.max(6, Math.ceil(cwPx)), ch = Math.max(8, Math.ceil(chPx));
+  const c = document.createElement('canvas'); c.width = cw*N; c.height = ch;
+  const x = c.getContext('2d');
+  let fs = ch*0.8;
+  x.font = `700 ${fs}px ${FONT}`;
+  const m = x.measureText('0').width || fs*0.6;
+  if (m > cw*0.94) fs *= cw*0.94/m;
+  x.font = `700 ${fs}px ${FONT}`;
+  x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillStyle = '#fff';
+  for (let i = 1; i < N; i++) x.fillText(RAMP[i], i*cw + cw/2, ch/2 + fs*0.04);
+  glyphPx = [cw, ch];
+  // measure how much of its cell each glyph actually inks (used for colour compensation)
+  const px = x.getImageData(0, 0, cw*N, ch).data;
+  for (let i = 0; i < N; i++){
+    let sum = 0;
+    for (let yy = 0; yy < ch; yy++) for (let xx = 0; xx < cw; xx++) sum += px[(yy*cw*N + i*cw + xx)*4 + 3];
+    S.cov[i] = sum / 255 / (cw*ch);
+  }
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texAtlas);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
+}
+
+/* ---------------------------------------------------- source -> cell grid */
+function drawDownscaled(src, w, h){
+  let cur = src, cw = src.width, chh = src.height;
+  while (cw/2 >= w*1.5 && chh/2 >= h*1.5){
+    const nw = Math.ceil(cw/2), nh = Math.ceil(chh/2);
+    const c = document.createElement('canvas'); c.width = nw; c.height = nh;
+    const x = c.getContext('2d'); x.imageSmoothingQuality = 'high';
+    x.drawImage(cur, 0, 0, nw, nh); cur = c; cw = nw; chh = nh;
+  }
+  const out = document.createElement('canvas'); out.width = w; out.height = h;
+  const x = out.getContext('2d', { willReadFrequently:true }); x.imageSmoothingQuality = 'high';
+  x.drawImage(cur, 0, 0, w, h);
+  return out;
+}
+function uploadGrid(){
+  const g = drawDownscaled(S.src, S.cols, S.rows);
+  const data = g.getContext('2d').getImageData(0, 0, S.cols, S.rows).data;
+  // auto-levels so any photo (dark, washed-out, high-key) fills the glyph ramp
+  const hist = new Uint32Array(256); const total = S.cols*S.rows;
+  for (let i = 0; i < data.length; i += 4)
+    hist[Math.round(0.299*data[i] + 0.587*data[i+1] + 0.114*data[i+2])]++;
+  const pct = p => { let a = 0; for (let i = 0; i < 256; i++){ a += hist[i]; if (a >= total*p) return i/255; } return 1; };
+  let lo = pct(0.02), hi = Math.min(1, pct(0.999)*1.04), med = pct(0.6);
+  if (hi - lo < 0.15){ const mid = (hi+lo)/2; lo = Math.max(0, mid-0.1); hi = Math.min(1, mid+0.1); }
+  const mn = Math.min(Math.max((med-lo)/(hi-lo), 0.12), 0.88);
+  const gamma = Math.min(Math.max(Math.log(0.4)/Math.log(mn), 0.9), 1.6);
+  S.levels = [lo, hi, gamma];
+  S.gridData = data;
+  updatePalette(data);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texGrid);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, g);
+  computeSkin();
+}
+/* ------------------------------------------------- detected colour palette */
+const hex = c => '#' + c.map(v => Math.round(v).toString(16).padStart(2, '0')).join('');
+function updatePalette(data){
+  // k-means on the cell colours (ignoring near-black background) -> dominant colours
+  const pts = [], step = Math.max(1, Math.floor(data.length/4/3000));
+  for (let i = 0; i < data.length; i += 4*step){
+    const r = data[i], g = data[i+1], b = data[i+2];
+    if (0.299*r + 0.587*g + 0.114*b > 22) pts.push([r, g, b]);
+  }
+  const el = $('palette'); el.textContent = '';
+  if (pts.length < 8){ document.documentElement.style.background = ''; return; }
+  const K = 5; let cent = [];
+  for (let k = 0; k < K; k++) cent.push(pts[Math.floor((k + 0.5)*pts.length/K)].slice());
+  let count = new Array(K).fill(0);
+  for (let it = 0; it < 10; it++){
+    const sum = cent.map(() => [0,0,0,0]);
+    for (const p of pts){
+      let best = 0, bd = 1e9;
+      for (let k = 0; k < K; k++){
+        const d = (p[0]-cent[k][0])**2 + (p[1]-cent[k][1])**2 + (p[2]-cent[k][2])**2;
+        if (d < bd){ bd = d; best = k; }
+      }
+      sum[best][0] += p[0]; sum[best][1] += p[1]; sum[best][2] += p[2]; sum[best][3]++;
+    }
+    cent = cent.map((c, k) => sum[k][3] ? [sum[k][0]/sum[k][3], sum[k][1]/sum[k][3], sum[k][2]/sum[k][3]] : c);
+    count = sum.map(s => s[3]);
+  }
+  const order = cent.map((c, k) => ({ c, n: count[k] })).filter(o => o.n).sort((a, b) => b.n - a.n);
+  order.forEach(o => {
+    const s = document.createElement('span'), h = hex(o.c);
+    s.style.background = h; s.title = h + ' (tap to copy)';
+    s.addEventListener('click', () => { try { navigator.clipboard.writeText(h); say('Copied ' + h, 1500); } catch (e) {} });
+    el.appendChild(s);
+  });
+  const d = order[0].c.map(Math.round);
+  document.documentElement.style.background =
+    `radial-gradient(ellipse at 50% 40%, rgba(${d[0]},${d[1]},${d[2]},.20), #050607 72%) fixed #050607`;
+}
+function gridColor(u, v){
+  const x = Math.min(S.cols-1, Math.max(0, Math.floor(u*S.cols)));
+  const y = Math.min(S.rows-1, Math.max(0, Math.floor(v*S.rows)));
+  const i = (y*S.cols + x)*4, d = S.gridData;
+  return [d[i]/255, d[i+1]/255, d[i+2]/255];
+}
+function computeSkin(){
+  S.eyes.forEach((e, k) => {
+    const pts = [[0,1.9],[-1.5,1.7],[1.5,1.7],[-1.9,0.2],[1.9,0.2],[0,-2.0]];
+    const acc = [0,0,0];
+    pts.forEach(([ox, oy]) => { const c = gridColor(e.cx + ox*e.rx*0.75, e.cy + oy*e.ry*0.75); acc[0]+=c[0]; acc[1]+=c[1]; acc[2]+=c[2]; });
+    S.skin[k*3] = acc[0]/pts.length; S.skin[k*3+1] = acc[1]/pts.length; S.skin[k*3+2] = acc[2]/pts.length;
+  });
+}
+
+/* ------------------------------------------------------------------ layout */
+function layout(){
+  if (!S.src) return;
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const barH = bar.offsetHeight + 12;
+  $('stage').style.inset = `0 0 ${barH}px 0`;          // keep the picture clear of the control bar
+  const availW = vw - 16, availH = vh - barH - 16;
+  const sc = Math.min(availW / S.iw, availH / S.ih);
+  S.boxW = Math.max(40, Math.floor(S.iw*sc)); S.boxH = Math.max(40, Math.floor(S.ih*sc));
+  let dpr = Math.min(window.devicePixelRatio || 1, 2);
+  while (S.boxW*S.boxH*dpr*dpr > 4.2e6 && dpr > 0.6) dpr *= 0.88;
+  S.dpr = dpr;
+  canvas.style.width = S.boxW + 'px'; canvas.style.height = S.boxH + 'px';
+  canvas.width = Math.round(S.boxW*dpr); canvas.height = Math.round(S.boxH*dpr);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+
+  if (S.userCols == null) S.cols = Math.round(Math.min(Math.max(S.boxW/6.2, 56), 130));
+  else S.cols = S.userCols;
+  detailIn.value = S.cols;
+  const cellW = S.boxW / S.cols;
+  S.rows = Math.max(10, Math.round(S.boxH / (cellW*CELL_ASPECT)));
+  buildAtlas(canvas.width / S.cols, canvas.height / S.rows);
+  uploadGrid();
+}
+
+/* ------------------------------------------------------------ image intake */
+async function toBitmap(blob){
+  try { return await createImageBitmap(blob, { imageOrientation:'from-image' }); }
+  catch (e) {
+    const url = URL.createObjectURL(blob);
+    try { const img = new Image(); img.decoding = 'async'; img.src = url; await img.decode(); return img; }
+    finally { setTimeout(() => URL.revokeObjectURL(url), 5000); }
+  }
+}
+function adoptSource(drawable, w, h, eyes, isDemo = false){
+  const MAXD = 2048, k = Math.min(1, MAXD / Math.max(w, h));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w*k)); c.height = Math.max(1, Math.round(h*k));
+  const x = c.getContext('2d'); x.fillStyle = '#000'; x.fillRect(0, 0, c.width, c.height);
+  x.imageSmoothingQuality = 'high'; x.drawImage(drawable, 0, 0, c.width, c.height);
+  S.src = c; S.iw = c.width; S.ih = c.height; S.isDemo = isDemo;
+  S.eyes = (eyes || []).slice(0, MAX_EYES);
+  S.revealStart = performance.now();
+  // keep an orientation-corrected JPEG of the photo so it can be remembered across visits
+  S.blobP = isDemo ? null : new Promise(r => c.toBlob(r, 'image/jpeg', 0.92));
+  layout();
+  if (!isDemo) saveState();
+}
+
+/* ------------------------------------------------- remember last photo */
+const DB = {
+  open(){ return new Promise((res, rej) => { const r = indexedDB.open('living-ascii', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); },
+  async get(k){ const db = await this.open(); return new Promise((res, rej) => { const q = db.transaction('kv').objectStore('kv').get(k);
+    q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); },
+  async set(k, v){ const db = await this.open(); return new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite');
+    t.objectStore('kv').put(v, k); t.oncomplete = () => res(); t.onerror = () => rej(t.error); }); },
+  async del(k){ const db = await this.open(); return new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite');
+    t.objectStore('kv').delete(k); t.oncomplete = () => res(); t.onerror = () => rej(t.error); }); },
+};
+let saveTimer = 0;
+function saveState(){
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(async () => {
+    if (S.isDemo || !S.blobP) return;
+    try {
+      const blob = await S.blobP;
+      await DB.set('last', { blob, eyes: S.eyes, cols: S.userCols, match: S.match, motion: S.motion, mono: S.mono });
+    } catch (e) { /* storage unavailable (private mode / some file:// contexts): just don't persist */ }
+  }, 400);
+}
+async function loadBlob(blob){
+  try {
+    say('Loading…', 0);
+    const bmp = await toBitmap(blob);
+    const w = bmp.width || bmp.naturalWidth, h = bmp.height || bmp.naturalHeight;
+    adoptSource(bmp, w, h, []);
+    if (bmp.close) bmp.close();
+    findEyes();
+  } catch (e) {
+    console.error(e);
+    say("Couldn't read that image. Try a JPG, PNG or WebP.", 5000);
+  }
+}
+
+/* ------------------------------------------------------------ eye finding */
+let landmarkerP = null;
+const withTimeout = (p, ms) => Promise.race([p, new Promise((_, r) => setTimeout(() => r(new Error('timeout')), ms))]);
+function getLandmarker(){
+  if (!landmarkerP) landmarkerP = (async () => {
+    const mp = await import(MP_JS);
+    const fileset = await mp.FilesetResolver.forVisionTasks(MP_WASM);
+    return mp.FaceLandmarker.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: MP_MODEL }, runningMode: 'IMAGE', numFaces: 4,
+      minFaceDetectionConfidence: 0.4 });
+  })();
+  return landmarkerP;
+}
+const L_EYE = [33,7,163,144,145,153,154,155,133,173,157,158,159,160,161,246];
+const R_EYE = [362,382,381,380,374,373,390,249,263,466,388,387,386,385,384,398];
+function eyeFromBox(minx, miny, maxx, maxy){
+  const cx = (minx+maxx)/2, cy = (miny+maxy)/2, hwPx = (maxx-minx)/2*S.iw;
+  return { cx, cy, rx: hwPx*1.35/S.iw, ry: hwPx*0.62/S.ih };
+}
+async function detectMediaPipe(){
+  const lm = await withTimeout(getLandmarker(), 12000);
+  const r = lm.detect(S.src);
+  const out = [];
+  (r.faceLandmarks || []).forEach(face => {
+    [L_EYE, R_EYE].forEach(set => {
+      let a = 1, b = 1, c = 0, d = 0;
+      set.forEach(i => { const p = face[i]; a = Math.min(a,p.x); b = Math.min(b,p.y); c = Math.max(c,p.x); d = Math.max(d,p.y); });
+      out.push(eyeFromBox(a, b, c, d));
+    });
+  });
+  return out;
+}
+async function detectNative(){
+  if (!('FaceDetector' in window)) return [];
+  const fd = new window.FaceDetector({ fastMode:false, maxDetectedFaces:4 });
+  const faces = await fd.detect(S.src);
+  const out = [];
+  faces.forEach(f => {
+    (f.landmarks || []).filter(l => l.type === 'eye').forEach(l => {
+      const xs = l.locations.map(p => p.x/S.iw), ys = l.locations.map(p => p.y/S.ih);
+      let a = Math.min(...xs), c = Math.max(...xs), b = Math.min(...ys), d = Math.max(...ys);
+      if ((c-a)*S.iw < f.boundingBox.width*0.08){
+        const hw = f.boundingBox.width*0.11/S.iw, hh = hw*S.iw/S.ih*0.5;
+        a = (a+c)/2 - hw; c = (a+c)/2 + hw; b = (b+d)/2 - hh; d = (b+d)/2 + hh;
+      }
+      out.push(eyeFromBox(a, b, c, d));
+    });
+  });
+  return out;
+}
+let detectToken = 0;
+async function findEyes(){
+  const token = ++detectToken;
+  say('Looking for eyes…', 0);
+  let eyes = [];
+  try { eyes = await detectMediaPipe(); } catch (e) { console.warn('MediaPipe unavailable:', e.message); }
+  if (token !== detectToken) return;
+  if (!eyes.length){ try { eyes = await detectNative(); } catch (e) { console.warn('FaceDetector failed', e); } }
+  if (token !== detectToken) return;
+  if (eyes.length){ S.eyes = eyes.slice(0, MAX_EYES); computeSkin(); saveState(); say(`Found ${S.eyes.length} eye${S.eyes.length>1?'s':''} — blinking on`); }
+  else say('No face found. Tap “Set eyes” to place them by hand for blinking.', 6000);
+}
+
+/* ------------------------------------------------------- manual eye setting */
+function setEyeMode(on){
+  S.setEyes = on; S.eyeClicks = [];
+  $('eyes').setAttribute('aria-pressed', on);
+  document.querySelectorAll('.marker').forEach(m => m.remove());
+  if (on) say('Tap the first eye, then the second', 0); else statusEl.classList.remove('show');
+}
+canvas.addEventListener('pointerdown', ev => {
+  if (!S.setEyes) return;
+  const r = canvas.getBoundingClientRect();
+  const u = (ev.clientX - r.left)/r.width, v = (ev.clientY - r.top)/r.height;
+  S.eyeClicks.push([u, v]);
+  const m = document.createElement('div'); m.className = 'marker';
+  m.style.left = (u*r.width) + 'px'; m.style.top = (v*r.height) + 'px'; wrap.appendChild(m);
+  if (S.eyeClicks.length === 2){
+    const [a, b] = S.eyeClicks;
+    const dist = Math.hypot((b[0]-a[0])*S.iw, (b[1]-a[1])*S.ih);
+    const hwPx = Math.max(3, dist*0.24);
+    S.eyes = [a, b].map(([cx, cy]) => ({ cx, cy, rx: hwPx*1.35/S.iw, ry: hwPx*0.62/S.ih }));
+    computeSkin(); detectToken++; saveState();
+    setTimeout(() => { setEyeMode(false); say('Eyes set — blinking on'); }, 500);
+  }
+});
+$('eyes').addEventListener('click', () => setEyeMode(!S.setEyes));
+
+/* ------------------------------------------------------------ demo portrait */
+function makeDemo(){
+  const W = 900, H = 1200, c = document.createElement('canvas'); c.width = W; c.height = H;
+  const x = c.getContext('2d');
+  let g = x.createRadialGradient(W*.5, H*.4, 80, W*.5, H*.5, 800);
+  g.addColorStop(0, '#2c4a52'); g.addColorStop(1, '#07090b'); x.fillStyle = g; x.fillRect(0, 0, W, H);
+  // hair back
+  x.fillStyle = '#2a1712'; x.beginPath(); x.ellipse(450, 470, 330, 420, 0, 0, 7); x.fill();
+  // shoulders
+  g = x.createLinearGradient(0, 850, 0, H); g.addColorStop(0, '#3b3f4a'); g.addColorStop(1, '#14161b');
+  x.fillStyle = g; x.beginPath(); x.moveTo(40, H); x.quadraticCurveTo(80, 880, 330, 840); x.lineTo(570, 840);
+  x.quadraticCurveTo(820, 880, 860, H); x.fill();
+  for (let i = 0; i < 260; i++){ x.fillStyle = `rgba(255,255,255,${Math.random()*.55})`;
+    x.fillRect(120 + Math.random()*660, 900 + Math.random()*290, 3, 3); }
+  // neck
+  x.fillStyle = '#c58f78'; x.fillRect(370, 740, 160, 160);
+  // face
+  g = x.createRadialGradient(400, 460, 40, 450, 520, 320); g.addColorStop(0, '#f2c3a8'); g.addColorStop(1, '#c98c74');
+  x.fillStyle = g; x.beginPath(); x.ellipse(450, 520, 235, 300, 0, 0, 7); x.fill();
+  // fringe
+  x.fillStyle = '#2a1712'; x.beginPath(); x.ellipse(450, 270, 250, 120, 0, Math.PI, 0); x.fill();
+  x.beginPath(); x.moveTo(215, 330); x.quadraticCurveTo(300, 200, 520, 235); x.quadraticCurveTo(380, 300, 215, 430); x.fill();
+  // cheeks
+  x.fillStyle = 'rgba(225,110,110,.35)';
+  [[330, 610], [570, 610]].forEach(([a, b]) => { x.beginPath(); x.ellipse(a, b, 60, 38, 0, 0, 7); x.fill(); });
+  // eyes
+  const eyes = [[360, 500], [540, 500]];
+  eyes.forEach(([a, b]) => {
+    x.fillStyle = '#fbf5f0'; x.beginPath(); x.ellipse(a, b, 52, 24, 0, 0, 7); x.fill();
+    x.fillStyle = '#5a3420'; x.beginPath(); x.arc(a, b, 22, 0, 7); x.fill();
+    x.fillStyle = '#080605'; x.beginPath(); x.arc(a, b, 10, 0, 7); x.fill();
+    x.fillStyle = '#fff'; x.beginPath(); x.arc(a-7, b-8, 5, 0, 7); x.fill();
+    x.strokeStyle = '#1a0d09'; x.lineWidth = 7; x.beginPath(); x.ellipse(a, b, 54, 26, 0, Math.PI*1.02, Math.PI*1.98); x.stroke();
+    x.lineWidth = 12; x.beginPath(); x.moveTo(a-62, b-62); x.quadraticCurveTo(a, b-92, a+62, b-60); x.stroke();
+  });
+  // nose + lips
+  x.strokeStyle = 'rgba(120,60,45,.55)'; x.lineWidth = 6; x.beginPath(); x.moveTo(450, 520); x.quadraticCurveTo(425, 610, 452, 628); x.stroke();
+  x.fillStyle = '#b3414c'; x.beginPath(); x.moveTo(375, 700); x.quadraticCurveTo(450, 675, 525, 700);
+  x.quadraticCurveTo(450, 765, 375, 700); x.fill();
+  x.fillStyle = '#e9c24a'; x.beginPath(); x.moveTo(245, 600); x.lineTo(285, 600); x.lineTo(265, 680); x.fill();
+  x.beginPath(); x.moveTo(615, 600); x.lineTo(655, 600); x.lineTo(635, 680); x.fill();
+  const hwPx = 52;
+  return { canvas: c, W, H, eyes: eyes.map(([a, b]) => ({ cx: a/W, cy: b/H, rx: hwPx*1.35/W, ry: hwPx*0.62/H })) };
+}
+function loadDemo(){
+  const d = makeDemo();
+  adoptSource(d.canvas, d.W, d.H, d.eyes, true);
+  computeSkin();
+}
+function syncUI(){
+  $('match').value = Math.round(S.match*100); $('motion').value = Math.round(S.motion*100);
+  $('mono').setAttribute('aria-pressed', !!S.mono);
+}
+async function restoreLast(){
+  const rec = await DB.get('last');
+  if (!rec || !rec.blob) return false;
+  S.userCols = rec.cols ?? null; S.match = rec.match ?? 1; S.motion = rec.motion ?? 0.35; S.mono = rec.mono ? 1 : 0; syncUI();
+  const bmp = await toBitmap(rec.blob);
+  adoptSource(bmp, bmp.width || bmp.naturalWidth, bmp.height || bmp.naturalHeight, rec.eyes || []);
+  if (bmp.close) bmp.close();
+  if (!(rec.eyes && rec.eyes.length)) findEyes();
+  say('Restored your last photo', 2500);
+  return true;
+}
+
+/* ------------------------------------------------------------ interaction */
+const P = { tx:.5, ty:.4, x:.5, y:.4, s:0, ts:.5, lastInput:-99, touch:false };
+function onPointer(ev){
+  if (!S.src) return;
+  const r = canvas.getBoundingClientRect();
+  P.tx = Math.min(1.25, Math.max(-0.25, (ev.clientX - r.left)/r.width));
+  P.ty = Math.min(1.25, Math.max(-0.25, (ev.clientY - r.top)/r.height));
+  P.lastInput = performance.now()/1000; P.touch = ev.pointerType === 'touch';
+}
+addEventListener('pointermove', onPointer, { passive:true });
+addEventListener('pointerdown', onPointer, { passive:true });
+document.addEventListener('pointerleave', () => { P.lastInput = -99; });
+
+/* ----------------------------------------------------------------- render */
+let t0 = performance.now(), last = t0, nextBlink = 2.2, blinkStart = -1, dbl = false;
+const eyeBuf = new Float32Array(MAX_EYES*4);
+function frame(now){
+  requestAnimationFrame(frame);
+  if (!gl || gl.isContextLost() || !S.src) return;
+  const t = (now - t0)/1000, dt = Math.min(0.05, (now - last)/1000); last = now;
+
+  // pointer: follow input, otherwise wander so touch / idle devices still feel alive
+  const idle = t - P.lastInput > 3;
+  if (idle){
+    P.tx = 0.5 + 0.28*Math.sin(t*0.45); P.ty = 0.38 + 0.22*Math.sin(t*0.33 + 1.2); P.ts = 0.5;
+  } else P.ts = P.touch && now/1000 - P.lastInput > 0.8 ? 0.6 : 1;
+  const k = 1 - Math.exp(-dt*(idle ? 2 : 7));
+  P.x += (P.tx - P.x)*k; P.y += (P.ty - P.y)*k; P.s += (P.ts - P.s)*(1 - Math.exp(-dt*3));
+
+  const rc = canvas.getBoundingClientRect();
+  reticle.style.transform = `translate(${rc.left + P.x*rc.width}px,${rc.top + P.y*rc.height}px)`;
+  reticle.style.opacity = (0.15 + 0.75*P.s) * (S.setEyes ? 0 : 1);
+
+  // blink envelope
+  let blink = 0;
+  if (forceBlink != null) blink = forceBlink;
+  else if (S.eyes.length){
+    if (blinkStart < 0 && t > nextBlink){ blinkStart = t; dbl = Math.random() < 0.22; }
+    if (blinkStart >= 0){
+      const x = (t - blinkStart)/0.30;
+      if (x >= 1){ blinkStart = -1; nextBlink = t + (dbl ? 0.12 : 2 + Math.random()*3.4); dbl = false; }
+      else { const sm = (a,b,v) => { const q = Math.min(1, Math.max(0, (v-a)/(b-a))); return q*q*(3-2*q); };
+             blink = sm(0, 0.35, x) * (1 - sm(0.5, 1, x)); }
+    }
+  }
+
+  const reveal = reduced ? 1 : Math.min(1, (now - S.revealStart)/3200);
+  const breath = Math.sin(t*(Math.PI*2/4.2)) * (reduced ? 0.4 : 1);
+
+  gl.uniform2f(U.uRes, canvas.width, canvas.height);
+  gl.uniform2f(U.uCells, S.cols, S.rows);
+  gl.uniform2f(U.uGlyph, glyphPx[0], glyphPx[1]);
+  gl.uniform2f(U.uPtr, P.x, P.y);
+  gl.uniform1f(U.uTime, t); gl.uniform1f(U.uReveal, reveal); gl.uniform1f(U.uN, N);
+  gl.uniform1f(U.uMono, S.mono); gl.uniform1f(U.uAspect, S.iw/S.ih);
+  gl.uniform1f(U.uPtrS, P.s); gl.uniform1f(U.uBreath, breath); gl.uniform1f(U.uBlink, blink);
+  gl.uniform3f(U.uLevels, S.levels[0], S.levels[1], S.levels[2]);
+  gl.uniform1f(U.uGain, S.gain); gl.uniform1f(U.uMatch, S.match); gl.uniform1fv(U.uCov, S.cov);
+  gl.uniform1f(U.uMotion, reduced ? Math.min(S.motion, 0.2) : S.motion);
+  const n = Math.min(S.eyes.length, MAX_EYES);
+  for (let i = 0; i < n; i++){ const e = S.eyes[i]; eyeBuf[i*4] = e.cx; eyeBuf[i*4+1] = e.cy; eyeBuf[i*4+2] = e.rx; eyeBuf[i*4+3] = e.ry; }
+  gl.uniform1f(U.uEyeN, n);
+  gl.uniform4fv(U.uEye, eyeBuf); gl.uniform3fv(U.uSkin, S.skin);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+
+/* -------------------------------------------------------------------- UI */
+fileIn.addEventListener('change', () => { const f = fileIn.files[0]; if (f) loadBlob(f); fileIn.value = ''; });
+$('match').addEventListener('input', e => { S.match = +e.target.value/100; saveState(); });
+$('motion').addEventListener('input', e => { S.motion = +e.target.value/100; saveState(); });
+detailIn.addEventListener('input', () => { S.userCols = +detailIn.value; layout(); saveState(); });
+$('mono').addEventListener('click', ev => { S.mono = S.mono ? 0 : 1; ev.currentTarget.setAttribute('aria-pressed', !!S.mono); saveState(); });
+$('reset').addEventListener('click', async () => {
+  try { await DB.del('last'); } catch (e) {}
+  S.userCols = null; S.match = 1; S.motion = 0.35; S.mono = 0; syncUI(); loadDemo(); say('Back to the demo portrait');
+});
+$('replay').addEventListener('click', () => { S.revealStart = performance.now(); });
+
+let dragDepth = 0; const dropEl = $('drop');
+addEventListener('dragenter', e => { e.preventDefault(); dragDepth++; dropEl.classList.add('on'); });
+addEventListener('dragleave', e => { e.preventDefault(); if (--dragDepth <= 0){ dragDepth = 0; dropEl.classList.remove('on'); } });
+addEventListener('dragover', e => e.preventDefault());
+addEventListener('drop', e => {
+  e.preventDefault(); dragDepth = 0; dropEl.classList.remove('on');
+  const f = [...(e.dataTransfer?.files || [])].find(f => f.type.startsWith('image/')); if (f) loadBlob(f);
+});
+addEventListener('paste', e => {
+  const it = [...(e.clipboardData?.items || [])].find(i => i.type.startsWith('image/'));
+  if (it) loadBlob(it.getAsFile());
+});
+
+let rz = 0;
+const relayout = () => { clearTimeout(rz); rz = setTimeout(layout, 120); };
+addEventListener('resize', relayout);
+addEventListener('orientationchange', relayout);
+if (window.visualViewport) visualViewport.addEventListener('resize', relayout);
+
+canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); });
+canvas.addEventListener('webglcontextrestored', () => { initGL(); layout(); });
+
+/* ------------------------------------------------------------------ start */
+try {
+  if (!initGL()) throw new Error('no webgl');
+  requestAnimationFrame(frame);
+  let restored = false;
+  try { restored = await restoreLast(); } catch (e) { console.warn('restore failed', e); }
+  if (!restored){ loadDemo(); say('Upload, drop or paste any photo', 4500); }
+} catch (e) {
+  console.error(e);
+  $('nogl').style.display = 'grid'; bar.style.display = 'none';
+}
+
+window.__portrait = { S, setBlink: v => { forceBlink = v; }, pointer: (x, y) => { P.tx = x; P.ty = y; P.lastInput = performance.now()/1000; } };
+})();
+</script>
+</body>
+</html>
